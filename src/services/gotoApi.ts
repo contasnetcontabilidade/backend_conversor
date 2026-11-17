@@ -3,6 +3,7 @@ import os from "os";
 import path from "path";
 import { AppError, getErrorMessage, isRecord } from "../lib/errors";
 import { getValidAccessToken } from "./gotoAuth";
+import { conferirNaLista, RamalConferido, ramaisDaPagina } from "./ramalGoto";
 import {
   getAccountKey,
   getChannelId,
@@ -235,6 +236,96 @@ export async function listarHistoricoChamadas(
       contatoNome: String((outro as Record<string, unknown>).name || ""),
     };
   });
+}
+
+// Todos os ramais da conta no GoTo (Voice Admin, escopo voice-admin.v1.read,
+// que ja vinha no OAuth). Paginado por nextPageMarker -> pageMarker (o nome do
+// parametro segue as outras APIs do GoTo, nao foi conferido na conta real).
+// Lista incompleta reprovaria ramal certo, entao ela volta VAZIA (= nao deu
+// para conferir) quando: uma pagina so repete ramais ja vistos (o GoTo ignorou
+// o pageMarker e devolveu a 1a de novo) ou o marcador nao acaba em 20 paginas
+// (a conta tem ~180 ramais).
+async function listarRamaisGoto(): Promise<string[]> {
+  const accountKey = await resolveAccountKey();
+  const numeros: string[] = [];
+  let marcador = "";
+  for (let pagina = 0; ; pagina++) {
+    if (pagina === 20) {
+      console.warn("[goto:ramais] 20 paginas sem fim; lista descartada");
+      return [];
+    }
+    const params = new URLSearchParams({ accountKey });
+    if (marcador) params.set("pageMarker", marcador);
+    const response = await authedFetch(
+      `${API_BASE}/voice-admin/v1/extensions?${params.toString()}`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    const payload = await readJson(response);
+    if (!response.ok) {
+      throw new AppError({
+        statusCode: 502,
+        code: "GOTO_RAMAIS_ERROR",
+        message: `Falha ao listar os ramais do GoTo (HTTP ${response.status}).`,
+        details: isRecord(payload) ? payload : undefined,
+      });
+    }
+    const lida = ramaisDaPagina(payload);
+    if (pagina === 0 && lida.numeros.length === 0) {
+      // So os nomes dos campos, nunca os valores (nomes de pessoas): e o que
+      // falta para acertar ramaisDaPagina se o formato for outro.
+      const item0 = isRecord(payload) && Array.isArray(payload.items) ? payload.items[0] : null;
+      console.warn(
+        "[goto:ramais] nenhum ramal na resposta; campos:",
+        isRecord(payload) ? Object.keys(payload).join(",") : typeof payload,
+        "| campos do 1o item:",
+        isRecord(item0) ? Object.keys(item0).join(",") : "-",
+      );
+    }
+    if (pagina > 0 && lida.numeros.length > 0 && lida.numeros.every((n) => numeros.includes(n))) {
+      console.warn("[goto:ramais] a pagina seguinte repetiu ramais ja lidos; lista descartada");
+      return [];
+    }
+    numeros.push(...lida.numeros);
+    if (!lida.proximo) return numeros;
+    marcador = lida.proximo;
+  }
+}
+
+// Cache por instancia: o Perfil confere a cada "Salvar", e ramal muda pouco.
+// Ramal que nao esta na lista forca uma releitura (se a lista tem mais de
+// 10 min), para um ramal criado hoje no GoTo nao ser reprovado por horas.
+const RAMAIS_VALIDADE_MS = 6 * 3_600_000;
+const RAMAIS_RELER_MS = 10 * 60_000;
+let ramaisCache: { numeros: string[]; lidoEm: number } | null = null;
+let ramaisEmVoo: Promise<string[]> | null = null;
+
+async function ramaisGoto(forcar: boolean): Promise<string[]> {
+  const idade = ramaisCache ? Date.now() - ramaisCache.lidoEm : Infinity;
+  if (ramaisCache && idade < (forcar ? RAMAIS_RELER_MS : RAMAIS_VALIDADE_MS)) {
+    return ramaisCache.numeros;
+  }
+  if (!ramaisEmVoo) {
+    ramaisEmVoo = listarRamaisGoto()
+      .then((numeros) => {
+        // Lista vazia nao vai para o cache: e falha de formato/permissao, e
+        // a proxima conferencia deve tentar de novo.
+        if (numeros.length > 0) ramaisCache = { numeros, lidoEm: Date.now() };
+        return numeros;
+      })
+      .finally(() => {
+        ramaisEmVoo = null;
+      });
+  }
+  return ramaisEmVoo;
+}
+
+// O ramal digitado existe no GoTo? Ver ramalGoto.ts para o porque.
+export async function conferirRamal(ramal: string): Promise<RamalConferido> {
+  const resultado = conferirNaLista(ramal, await ramaisGoto(false));
+  if (resultado.conferido && !resultado.existe) {
+    return conferirNaLista(ramal, await ramaisGoto(true));
+  }
+  return resultado;
 }
 
 // Extrai o recordingId do relatorio (participants[].recordings[].id).
