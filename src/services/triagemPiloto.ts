@@ -1,3 +1,4 @@
+import { waitUntil } from "@vercel/functions";
 import { getErrorMessage } from "../lib/errors";
 import { CLAUDE_MODEL } from "./claude";
 import { registrarErro } from "./erros";
@@ -333,14 +334,23 @@ export async function conferirCaixa(
 // O "feito" e as conversas encerradas vencem em 30 dias. A limpeza roda na
 // primeira conferencia do dia de cada instancia, em segundo plano: e so para
 // o banco nao crescer, a leitura ja ignora o que venceu.
+// O waitUntil e o que segura a instancia da Vercel viva ate o DELETE acabar.
+// Sem ele, a conferencia respondia, a instancia congelava no meio do DELETE
+// e, ao acordar, o timeout de 10 s ja tinha passado: "limpeza dos vencidos
+// falhou: The operation was aborted due to timeout" todo dia (16-17/11/2026).
 let diaDaLimpeza = "";
 function limparVencidosUmaVezPorDia(): void {
   const dia = new Date().toISOString().slice(0, 10);
   if (dia === diaDaLimpeza) return;
   diaDaLimpeza = dia;
-  bancoDaTriagem()
+  const tarefa = bancoDaTriagem()
     .limparVencidos()
     .catch((e) => avisarFalhaDeFundo("limpeza dos vencidos falhou", e));
+  try {
+    waitUntil(tarefa);
+  } catch {
+    // Fora da Vercel o waitUntil nao existe; a tarefa segue no processo local.
+  }
 }
 
 function avisarFalhaDeFundo(oQue: string, e: unknown): void {
