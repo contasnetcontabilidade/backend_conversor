@@ -199,6 +199,7 @@ src/
 | `GET`  | `/goto/eventos`        | Polling do desktop: drena os eventos "call-ended" pendentes da fila.                                       |
 | `GET`  | `/goto/historico`      | `?ramal&limit` — últimas ligações de um ramal (API de call-history).                                 |
 | `GET`  | `/goto/ably-token`     | `?ramal` — devolve um TokenRequest do Ably escopado só naquele ramal. Desde a 1.9.5 o app manda também `versao`, `setor` e `pc`, anotados para a aba Online. |
+| `GET`  | `/goto/ramal/conferir` | `?ramal` — o Perfil do app confere se o ramal digitado existe no GoTo (`GET /voice-admin/v1/extensions`, lista guardada 6 h por instância). Devolve `{ conferido, existe, sugestao? }`; a sugestão só cobre zero à esquerda (`60` → `060`). Lista vazia = `conferido: false` (o app salva assim mesmo); falha do GoTo = 502 `GOTO_RAMAIS_ERROR`. |
 | `POST` | `/goto/chamado`        | Baixa a gravação, transcreve e resume para um`conversationSpaceId`.                                    |
 
 ### 4.3 Suite360 (`suite360.controller.ts`)
