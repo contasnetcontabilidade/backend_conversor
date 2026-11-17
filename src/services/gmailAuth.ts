@@ -1,4 +1,4 @@
-import { AppError, getErrorMessage } from "../lib/errors";
+import { AppError, getErrorMessage, isRecord } from "../lib/errors";
 import {
   getGmailAccess,
   getGmailRefresh,
@@ -194,6 +194,28 @@ export async function exchangeCodeForTokens(
 // Cache do access token POR e-mail (resiliente a store indisponivel).
 const memAccess = new Map<string, { token: string; expiresAt: number }>();
 
+// O Google responde 400 invalid_grant quando a autorizacao da conta morreu:
+// revogada pela pessoa ou pelo admin, conta suspensa ou desativada (o e-mail
+// antigo de quem mudou de setor), ou reautenticacao exigida pelo Workspace
+// (error_subtype invalid_rapt). Repetir nao resolve, so reconectar. Isso saia
+// como 502 GMAIL_TOKEN_ERROR, o app dizia "servico indisponivel, tente
+// novamente" e a pessoa clicava em atualizar sem parar (16/11/2026). Vira o
+// mesmo 401 de conta sem autorizacao, que o app ja traduz para "Reconecte em
+// Configurar perfil". Outro erro do Google (5xx, rede) segue como 502.
+export function acessoRevogado(email: string, error: unknown): AppError | null {
+  if (!(error instanceof AppError) || error.code !== "GMAIL_TOKEN_ERROR") return null;
+  const d = error.details;
+  if (!isRecord(d) || d.error !== "invalid_grant") return null;
+  const motivo = String(d.error_description || d.error_subtype || d.error);
+  // O errorHandler so loga 5xx: sem esta linha, a conta morta sumiria do log.
+  console.warn(`[gmail] autorizacao do Google perdida para ${email}: ${motivo}`);
+  return new AppError({
+    statusCode: 401,
+    code: "GMAIL_NOT_AUTHORIZED",
+    message: `Conta Google ${email} perdeu a autorizacao (${motivo}). Reconecte no app (Configurar Perfil).`,
+  });
+}
+
 async function refreshAccessToken(email: string): Promise<string> {
   const refreshToken = await getGmailRefresh(email).catch(() => null);
   if (!refreshToken) {
@@ -206,6 +228,8 @@ async function refreshAccessToken(email: string): Promise<string> {
   const tokens = await requestToken({
     grant_type: "refresh_token",
     refresh_token: refreshToken,
+  }).catch((error: unknown) => {
+    throw acessoRevogado(email, error) || error;
   });
   // O Google normalmente NAO devolve novo refresh token no refresh; guarda se vier.
   if (tokens.refresh_token && tokens.refresh_token !== refreshToken) {
