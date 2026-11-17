@@ -14,6 +14,7 @@ import {
   gotoHistoricoController,
   gotoOAuthCallbackController,
   gotoOAuthStartController,
+  gotoRamalConferirController,
   gotoSetupController,
   gotoWebhookController,
 } from "../controllers/goto.controller";
@@ -120,6 +121,7 @@ apiRouter.get("/goto/eventos", asyncHandler(gotoEventosController));
 apiRouter.get("/goto/historico", asyncHandler(gotoHistoricoController));
 apiRouter.get("/goto/gravacao", asyncHandler(gotoGravacaoController));
 apiRouter.get("/goto/ably-token", asyncHandler(gotoAblyTokenController));
+apiRouter.get("/goto/ramal/conferir", asyncHandler(gotoRamalConferirController));
 apiRouter.post("/goto/chamado", asyncHandler(gotoChamadoController));
 
 // --- Integracao Suite360/SuiteWeb (criacao de chamados com revisao) ---
