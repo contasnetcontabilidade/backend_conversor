@@ -17,6 +17,7 @@ import {
   extractRecordings,
   participantesDoRelatorio,
   getCallReport,
+  conferirRamal,
   listarHistoricoChamadas,
   obterGravacao,
   setupCallEventsSubscription,
@@ -583,6 +584,31 @@ export async function gotoAblyTokenController(req: Request, res: Response) {
   }
   const tokenRequest = await createRamalTokenRequest(ramal);
   res.status(200).json(tokenRequest);
+}
+
+// GET /goto/ramal/conferir?ramal=XXX — o Perfil do app confere, antes de salvar,
+// se o ramal digitado existe no GoTo ("60" quando o ramal e "060" deixava a
+// pessoa sem nenhum aviso de ligacao; ver services/ramalGoto.ts). Falha do GoTo
+// sai como erro (502) e o app salva assim mesmo; quem decide e o app.
+export async function gotoRamalConferirController(req: Request, res: Response) {
+  const ramal = typeof req.query.ramal === "string" ? req.query.ramal.trim() : "";
+  if (!/^\d+$/.test(ramal)) {
+    throw new AppError({
+      statusCode: 400,
+      code: "RAMAL_REQUIRED",
+      message: "Informe o parametro 'ramal' (so numeros).",
+    });
+  }
+  const data = await conferirRamal(ramal);
+  if (data.conferido === false) {
+    console.warn(`[goto:ramais] ramal ${ramal} nao conferido: ${data.motivo}`);
+  } else if (data.existe === false) {
+    console.log(
+      `[goto:ramais] ramal ${ramal} nao existe no GoTo` +
+        (data.sugestao ? ` (sugestao ${data.sugestao})` : ""),
+    );
+  }
+  res.status(200).json({ ok: true, data });
 }
 
 // GET /goto/eventos — o desktop faz polling; drena eventos pendentes.
