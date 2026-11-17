@@ -58,6 +58,15 @@ create table if not exists public.triagem_encerrada (
   primary key (conta, thread_id)
 );
 
+-- A limpeza diária apaga por expira_em (expira_em < agora). Sem índice, o
+-- DELETE lê a tabela inteira; a limpeza estourou o tempo de 10 s todo dia em
+-- 16-17/11/2026 (a outra metade do problema era a instância congelar, ver
+-- limparVencidosUmaVezPorDia).
+create index if not exists triagem_feito_expira_em_idx
+  on public.triagem_feito (expira_em);
+create index if not exists triagem_encerrada_expira_em_idx
+  on public.triagem_encerrada (expira_em);
+
 -- O que ia para triagem:list. A cópia para análise (Desktop\Database) leva
 -- para o DuckDB e apaga daqui o que já copiou, menos o mais novo. "registro" é
 -- o texto JSON exato, não jsonb: a cópia reconhece o que já tem pelo hash do
