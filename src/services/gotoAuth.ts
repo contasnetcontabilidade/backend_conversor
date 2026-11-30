@@ -13,11 +13,17 @@ import {
 const AUTH_BASE =
   process.env.GOTO_AUTH_BASE || "https://authentication.logmeininc.com";
 
+// O token recebe só os escopos PEDIDOS aqui, mesmo que o client tenha mais
+// marcados no GoTo. Sem recording.v1.read, o player das ligações dá 403
+// ("Falha ao obter token da gravacao"). Em 27/11/2026, o token autorizado pelo
+// /oauth/start veio sem ele; o antigo tinha 39 escopos porque foi autorizado
+// fora deste fluxo. Mudou a lista? Um super-admin tem que reautorizar.
 export const GOTO_SCOPES = [
   "call-events.v1.events.read",
   "call-events.v1.notifications.manage",
   "cr.v1.read",
   "voice-admin.v1.read",
+  "recording.v1.read",
 ];
 
 interface GotoTokenResponse {
