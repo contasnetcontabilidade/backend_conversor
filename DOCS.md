@@ -412,6 +412,14 @@ Duas travas: se o filtro deixaria a lista vazia, devolve todos (chamado sem
 atendente é pior que um atendente a mais); e o `caller` reaproveita a linha já
 analisada, senão quem liga sai sempre como "sem evidência" no log.
 
+**O aviso de ligação encerrada não usa a primeira trava.** Ela serve ao chamado.
+No aviso, fazia a fila inteira receber a ligação que ninguém atendeu, e o "Abrir
+chamado" dela acaba em erro: sem atendimento não há gravação. Quem decide é
+`quemAvisar()`: só fica de fora o ramal com prova de que o telefone apenas
+tocou; sem evidência, ou com trecho gravado, o aviso sai. O log `[goto:route]`
+traz a prova de cada ramal em `provas=[...]` e termina em `ninguem atendeu,
+aviso nao enviado` quando nada é publicado.
+
 Cada preview com mais de um ramal registra a decisão e a prova:
 
 ```
