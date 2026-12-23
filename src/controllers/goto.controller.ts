@@ -337,6 +337,15 @@ function somenteQuemAtendeu(linhas: ParticipanteLinha[]): ParticipanteLinha[] {
   return ficam.length ? ficam : linhas;
 }
 
+// Quem recebe o aviso de ligacao encerrada. A trava acima serve ao CHAMADO; no
+// aviso ela fazia a fila inteira receber a ligacao que ninguem pegou, e esse
+// aviso nao leva a nada: sem atendimento nao ha gravacao, e o "Abrir chamado"
+// do app acaba em erro. So fica de fora quem tem PROVA de que so viu tocar. Sem
+// evidencia, ou com trecho gravado, avisa: perder ligacao atendida e pior.
+export function quemAvisar(linhas: ParticipanteLinha[]): ParticipanteLinha[] {
+  return linhas.filter((l) => l.atendeu !== false || l.temGravacao);
+}
+
 // Analisa o relatorio: externo (com numero do cliente) ou interno (caller + answerers).// Analisa o relatorio: externo (com numero do cliente) ou interno (caller + answerers).
 export function analisarChamada(
   report: Record<string, unknown>,
@@ -455,6 +464,7 @@ async function publicarRamal(ramal: string, ev: CallEndedEvent): Promise<void> {
 //  - Externa: notifica quem ATENDEU, com o numero do cliente.
 //  - Interna: escalonamento -> quem LIGOU primeiro; se nao abrir chamado em
 //    ~25s, notifica quem ATENDEU. Ambos veem o ramal+nome do outro participante.
+//  - Ninguem atendeu: nao notifica (ver quemAvisar).
 async function routeCallEnded(
   conversationSpaceId: string,
   event: CallEndedEvent,
@@ -484,12 +494,18 @@ async function routeCallEnded(
       console.log(`[goto:route] conv=${conversationSpaceId} analise=null (sem participantes?)`);
       return;
     }
+    const answerers = quemAvisar(analise.answerers);
+    // provas: o que o relatorio disse de cada ramal. E o que mostra por que um
+    // aviso saiu ou nao, sem precisar pedir o relatorio de novo.
     console.log(
       `[goto:route] conv=${conversationSpaceId} tipo=${analise.tipo} ` +
         `caller=${analise.caller?.ramal || "-"} ` +
         `answerers=[${analise.answerers.map((a) => a.ramal).join(",")}] ` +
-        `numeroExterno=${analise.numeroExterno || "-"}`,
+        `numeroExterno=${analise.numeroExterno || "-"} ` +
+        `provas=[${analise.answerers.map((a) => `${a.ramal}:${a.atendeuPor || "-"}`).join(",")}]` +
+        (answerers.length ? "" : " ninguem atendeu, aviso nao enviado"),
     );
+    if (answerers.length === 0) return;
 
     if (analise.tipo === "externo") {
       // Numero do CLIENTE:
@@ -510,14 +526,12 @@ async function routeCallEnded(
         tipo: "externo",
         contatoNumero: numeroCliente,
       };
-      await Promise.all(analise.answerers.map((a) => publicarRamal(a.ramal, ev)));
+      await Promise.all(answerers.map((a) => publicarRamal(a.ramal, ev)));
       return;
     }
 
     // Interno: escalonamento.
-    const { caller, answerers } = analise;
-    if (answerers.length === 0) return; // ninguem atendeu -> nada a fazer
-
+    const { caller } = analise;
     if (!caller) {
       // sem caller identificavel -> notifica os answerers direto.
       await Promise.all(
