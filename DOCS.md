@@ -420,6 +420,16 @@ tocou; sem evidência, ou com trecho gravado, o aviso sai. O log `[goto:route]`
 traz a prova de cada ramal em `provas=[...]` e termina em `ninguem atendeu,
 aviso nao enviado` quando nada é publicado.
 
+**Na ligação que nós fazemos, quem decide é o cliente.** O ramal de quem liga já
+fica `CONNECTED` com o telefone do cliente ainda em `RINGING` (exemplos de Call
+Events na documentação do GoTo), então o status do ramal não prova conversa. Na
+saída, `analisarChamada()` devolve `cliente`, com o que o número de fora teve em
+`callStates`, e o aviso não sai se ele só tocou. O log mostra em `cliente=[...]`.
+Exceção: dois ramais conectados conversaram entre si, como na interna que também
+chama o celular da pessoa, e aí o aviso sai. A caixa postal da operadora atende a
+ligação, então conta como atendida. O `callerOutcome` do GoTo não serve aqui: ele
+só existe no `report-summaries`, não no relatório completo.
+
 Cada preview com mais de um ramal registra a decisão e a prova:
 
 ```
