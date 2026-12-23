@@ -10,34 +10,48 @@ interface Ramal {
   gravou?: boolean;
   ligou?: boolean;
 }
-function relatorio(ramais: Ramal[], externo = true): Record<string, unknown> {
+interface Opcoes {
+  /** Interna: sem numero de fora. No GoTo ela tambem vem como OUTBOUND. */
+  interna?: boolean;
+  direction?: "INBOUND" | "OUTBOUND";
+  /** Status do numero de fora, na mesma linha do tempo. */
+  cliente?: string[];
+}
+function relatorio(ramais: Ramal[], opcoes: Opcoes = {}): Record<string, unknown> {
+  const { interna = false, direction = interna ? "OUTBOUND" : "INBOUND", cliente = [] } = opcoes;
   const linha = (r: Ramal) => ({
     id: `id-${r.ramal}`,
     originator: r.ligou ? `id-${r.ramal}` : "id-de-quem-ligou",
     type: { value: "LINE", extensionNumber: r.ramal, name: `PESSOA ${r.ramal} - SETOR` },
     ...(r.gravou ? { recordings: [{ id: `rec-${r.ramal}` }] } : {}),
   });
-  const cliente = {
+  const deFora = {
     id: "id-cliente",
     originator: "id-cliente",
     type: { value: "PHONE_NUMBER", number: "+557530000000", caller: { number: "+5575999990000" } },
   };
-  const etapas = Math.max(0, ...ramais.map((r) => r.status?.length ?? 0));
+  const etapas = Math.max(cliente.length, ...ramais.map((r) => r.status?.length ?? 0));
   return {
-    direction: externo ? "INBOUND" : "INTERNAL",
-    participants: [...(externo ? [cliente] : []), ...ramais.map(linha)],
+    direction,
+    participants: [...(interna ? [] : [deFora]), ...ramais.map(linha)],
     callStates: Array.from({ length: etapas }, (_, i) => ({
-      participants: ramais
-        .filter((r) => r.status?.[i])
-        .map((r) => ({ ...linha(r), status: { value: r.status?.[i] } })),
+      participants: [
+        ...ramais
+          .filter((r) => r.status?.[i])
+          .map((r) => ({ ...linha(r), status: { value: r.status?.[i] } })),
+        ...(cliente[i] ? [{ ...deFora, status: { value: cliente[i] } }] : []),
+      ],
     })),
   };
 }
 const SO_TOCOU = ["RINGING", "DISCONNECTING"];
 const ATENDEU = ["RINGING", "CONNECTED", "DISCONNECTING"];
+// Quem liga: o proprio ramal toca, conecta e fica assim enquanto o outro toca.
+const LIGOU = ["RINGING", "CONNECTED", "CONNECTED", "DISCONNECTING"];
 
 function avisados(rel: Record<string, unknown>): string[] {
-  return quemAvisar(analisarChamada(rel)?.answerers ?? []).map((l) => l.ramal);
+  const analise = analisarChamada(rel);
+  return analise ? quemAvisar(analise).map((l) => l.ramal) : [];
 }
 
 test("fila em que ninguem atendeu: ninguem e avisado", () => {
@@ -61,9 +75,10 @@ test("fila com um atendimento: so quem atendeu e avisado", () => {
 });
 
 test("interna: avisa quando o outro ramal atendeu, e nao quando so tocou", () => {
-  const ligou = { ramal: "258", status: ["CONNECTED", "CONNECTED", "DISCONNECTING"], ligou: true };
-  assert.deepEqual(avisados(relatorio([ligou, { ramal: "252", status: ATENDEU }], false)), ["252"]);
-  assert.deepEqual(avisados(relatorio([ligou, { ramal: "252", status: SO_TOCOU }], false)), []);
+  const ligou = { ramal: "258", status: LIGOU, ligou: true };
+  const com = (status: string[]) => relatorio([ligou, { ramal: "252", status }], { interna: true });
+  assert.deepEqual(avisados(com(ATENDEU)), ["252"]);
+  assert.deepEqual(avisados(com(SO_TOCOU)), []);
 });
 
 test("mesmo ramal em dois aparelhos: atender em um basta", () => {
@@ -90,4 +105,44 @@ test("na duvida avisa: sem status no relatorio, ou so tocou mas tem gravacao", (
     ),
     ["102"],
   );
+});
+
+test("saida: o ramal conectado nao basta, quem decide e o cliente", () => {
+  const saida = (cliente?: string[]) =>
+    relatorio([{ ramal: "258", status: LIGOU, ligou: true, gravou: true }], {
+      direction: "OUTBOUND",
+      cliente,
+    });
+  assert.deepEqual(avisados(saida(["", "RINGING", "RINGING", "DISCONNECTING"])), []);
+  assert.deepEqual(avisados(saida(["", "RINGING", "CONNECTED", "DISCONNECTING"])), ["258"]);
+  // Na duvida avisa: sem status do cliente, ou com status que nao conhecemos.
+  assert.deepEqual(avisados(saida()), ["258"]);
+  assert.deepEqual(avisados(saida(["", "RINGING", "STATUS_NOVO", "DISCONNECTING"])), ["258"]);
+});
+
+test("saida: evento so com {id, status} ainda diz se o cliente atendeu", () => {
+  const rel = relatorio([{ ramal: "258", status: LIGOU, ligou: true }], {
+    direction: "OUTBOUND",
+    cliente: ["", "RINGING", "RINGING", "DISCONNECTING"],
+  });
+  for (const etapa of rel.callStates as { participants: Record<string, unknown>[] }[]) {
+    for (const p of etapa.participants) if (p.id === "id-cliente") delete p.type;
+  }
+  assert.deepEqual(avisados(rel), []);
+});
+
+test("dois ramais conversaram e o celular so tocou: avisa", () => {
+  const rel = relatorio(
+    [
+      { ramal: "258", status: LIGOU, ligou: true },
+      { ramal: "252", status: ATENDEU },
+    ],
+    { direction: "OUTBOUND", cliente: SO_TOCOU },
+  );
+  assert.deepEqual(avisados(rel), ["258", "252"]);
+});
+
+test("entrada: o status do cliente nao entra na conta", () => {
+  const rel = relatorio([{ ramal: "101", status: ATENDEU }], { cliente: SO_TOCOU });
+  assert.deepEqual(avisados(rel), ["101"]);
 });
