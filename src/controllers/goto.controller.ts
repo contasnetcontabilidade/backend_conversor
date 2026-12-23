@@ -182,6 +182,8 @@ export interface AnaliseChamada {
   numeroExterno?: string; // externo
   caller?: ParticipanteLinha; // interno: quem ligou
   answerers: ParticipanteLinha[]; // TODOS que atenderam (inclui transferidos)
+  /** So na ligacao que NOS fizemos para fora: o cliente atendeu? */
+  cliente?: { atendeu: boolean | null; por: string };
 }
 
 // Um mesmo ramal aparece VARIAS vezes no relatorio — uma por dispositivo
@@ -342,8 +344,30 @@ function somenteQuemAtendeu(linhas: ParticipanteLinha[]): ParticipanteLinha[] {
 // aviso nao leva a nada: sem atendimento nao ha gravacao, e o "Abrir chamado"
 // do app acaba em erro. So fica de fora quem tem PROVA de que so viu tocar. Sem
 // evidencia, ou com trecho gravado, avisa: perder ligacao atendida e pior.
-export function quemAvisar(linhas: ParticipanteLinha[]): ParticipanteLinha[] {
-  return linhas.filter((l) => l.atendeu !== false || l.temGravacao);
+export function quemAvisar(analise: AnaliseChamada): ParticipanteLinha[] {
+  const { answerers, cliente } = analise;
+  // Dois ramais conectados conversaram entre si, mesmo que o numero de fora so
+  // tenha tocado (ex.: interna que tambem chama o celular da pessoa).
+  const ramaisConectados = answerers.filter((l) => l.atendeu === true).length;
+  if (cliente?.atendeu === false && ramaisConectados < 2) return [];
+  return answerers.filter((l) => l.atendeu !== false || l.temGravacao);
+}
+
+// Status que os numeros de fora tiveram em callStates. Vazio = nao informado.
+function statusDeFora(report: Record<string, unknown>): Set<string> {
+  const lista = (v: unknown) => (Array.isArray(v) ? v.filter(isRecord) : []);
+  const deFora = (p: Record<string, unknown>) =>
+    isRecord(p.type) && String(p.type.value || "").startsWith("PHONE_NUMBER");
+  // O evento pode trazer so {id, status}: ai o id diz quem e.
+  const ids = new Set(lista(report.participants).filter(deFora).map((p) => p.id).filter(Boolean));
+  const status = new Set<string>();
+  for (const evento of lista(report.callStates)) {
+    for (const p of lista(evento.participants)) {
+      const st = isRecord(p.status) ? String(p.status.value || "") : "";
+      if (st && (deFora(p) || ids.has(p.id))) status.add(st.toUpperCase());
+    }
+  }
+  return status;
 }
 
 // Analisa o relatorio: externo (com numero do cliente) ou interno (caller + answerers).// Analisa o relatorio: externo (com numero do cliente) ou interno (caller + answerers).
@@ -397,6 +421,13 @@ export function analisarChamada(
       tipo: "externo",
       numeroExterno,
       answerers: somenteQuemAtendeu(dedupRamal(todasLinhas)),
+      // Quando nos ligamos, o ramal ja fica CONNECTED com o telefone do cliente
+      // ainda tocando (Call Events, na doc do GoTo). Quem diz se houve conversa
+      // e o status do cliente. A caixa postal da operadora atende a ligacao,
+      // entao conta como atendida.
+      ...(direction === "OUTBOUND"
+        ? { cliente: decidirAtendeu({}, false, undefined, statusDeFora(report)) }
+        : {}),
     };
   }
 
@@ -464,7 +495,7 @@ async function publicarRamal(ramal: string, ev: CallEndedEvent): Promise<void> {
 //  - Externa: notifica quem ATENDEU, com o numero do cliente.
 //  - Interna: escalonamento -> quem LIGOU primeiro; se nao abrir chamado em
 //    ~25s, notifica quem ATENDEU. Ambos veem o ramal+nome do outro participante.
-//  - Ninguem atendeu: nao notifica (ver quemAvisar).
+//  - Ninguem atendeu (na saida, o cliente): nao notifica (ver quemAvisar).
 async function routeCallEnded(
   conversationSpaceId: string,
   event: CallEndedEvent,
@@ -494,7 +525,7 @@ async function routeCallEnded(
       console.log(`[goto:route] conv=${conversationSpaceId} analise=null (sem participantes?)`);
       return;
     }
-    const answerers = quemAvisar(analise.answerers);
+    const answerers = quemAvisar(analise);
     // provas: o que o relatorio disse de cada ramal. E o que mostra por que um
     // aviso saiu ou nao, sem precisar pedir o relatorio de novo.
     console.log(
@@ -503,6 +534,7 @@ async function routeCallEnded(
         `answerers=[${analise.answerers.map((a) => a.ramal).join(",")}] ` +
         `numeroExterno=${analise.numeroExterno || "-"} ` +
         `provas=[${analise.answerers.map((a) => `${a.ramal}:${a.atendeuPor || "-"}`).join(",")}]` +
+        (analise.cliente ? ` cliente=[${analise.cliente.por}]` : "") +
         (answerers.length ? "" : " ninguem atendeu, aviso nao enviado"),
     );
     if (answerers.length === 0) return;
