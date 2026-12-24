@@ -184,6 +184,8 @@ export interface AnaliseChamada {
   answerers: ParticipanteLinha[]; // TODOS que atenderam (inclui transferidos)
   /** So na ligacao que NOS fizemos para fora: o cliente atendeu? */
   cliente?: { atendeu: boolean | null; por: string };
+  /** So na entrada: quem atendeu foi um numero de fora (desvio para o celular). */
+  atendidaFora?: boolean;
 }
 
 // Um mesmo ramal aparece VARIAS vezes no relatorio — uma por dispositivo
@@ -344,8 +346,12 @@ function somenteQuemAtendeu(linhas: ParticipanteLinha[]): ParticipanteLinha[] {
 // aviso nao leva a nada: sem atendimento nao ha gravacao, e o "Abrir chamado"
 // do app acaba em erro. So fica de fora quem tem PROVA de que so viu tocar. Sem
 // evidencia, ou com trecho gravado, avisa: perder ligacao atendida e pior.
-export function quemAvisar(analise: AnaliseChamada): ParticipanteLinha[] {
-  const { answerers, cliente } = analise;
+export function quemAvisar(analise: AnaliseChamada, cortado = false): ParticipanteLinha[] {
+  const { answerers, cliente, atendidaFora } = analise;
+  // Nestes dois casos "so tocou" nao prova nada, e vale a lista do chamado: no
+  // relatorio cortado o atendimento pode ter ficado de fora (ver relatorioCortado),
+  // e no desvio quem conecta e o celular da pessoa, nao o ramal dela.
+  if (cortado || atendidaFora) return answerers;
   // Dois ramais conectados conversaram entre si, mesmo que o numero de fora so
   // tenha tocado (ex.: interna que tambem chama o celular da pessoa).
   const ramaisConectados = answerers.filter((l) => l.atendeu === true).length;
@@ -354,17 +360,21 @@ export function quemAvisar(analise: AnaliseChamada): ParticipanteLinha[] {
 }
 
 // Status que os numeros de fora tiveram em callStates. Vazio = nao informado.
-function statusDeFora(report: Record<string, unknown>): Set<string> {
+// Na entrada, `semQuemLigou` tira o cliente (id igual ao originator) e sobra o
+// celular do desvio. Na saida quem liga e um ramal, entao nao ha quem tirar.
+function statusDeFora(report: Record<string, unknown>, semQuemLigou: boolean): Set<string> {
   const lista = (v: unknown) => (Array.isArray(v) ? v.filter(isRecord) : []);
-  const deFora = (p: Record<string, unknown>) =>
-    isRecord(p.type) && String(p.type.value || "").startsWith("PHONE_NUMBER");
-  // O evento pode trazer so {id, status}: ai o id diz quem e.
-  const ids = new Set(lista(report.participants).filter(deFora).map((p) => p.id).filter(Boolean));
+  const conta = (p: Record<string, unknown>) =>
+    isRecord(p.type) &&
+    String(p.type.value || "").startsWith("PHONE_NUMBER") &&
+    !(semQuemLigou && p.id === p.originator);
+  // O evento pode trazer so {id, status}: ai a lista diz quem e.
+  const porId = new Map(lista(report.participants).filter((p) => p.id).map((p) => [p.id, p]));
   const status = new Set<string>();
   for (const evento of lista(report.callStates)) {
     for (const p of lista(evento.participants)) {
       const st = isRecord(p.status) ? String(p.status.value || "") : "";
-      if (st && (deFora(p) || ids.has(p.id))) status.add(st.toUpperCase());
+      if (st && conta(porId.get(p.id) ?? p)) status.add(st.toUpperCase());
     }
   }
   return status;
@@ -416,6 +426,8 @@ export function analisarChamada(
       direction === "INBOUND"
         ? String(callerObj.number || t.number || "")
         : String(t.number || callerObj.number || "");
+    const saida = direction === "OUTBOUND";
+    const fora = decidirAtendeu({}, false, undefined, statusDeFora(report, !saida));
     // Externo: TODOS os ramais LINE sao atendentes (inclui os transferidos).
     return {
       tipo: "externo",
@@ -425,9 +437,7 @@ export function analisarChamada(
       // ainda tocando (Call Events, na doc do GoTo). Quem diz se houve conversa
       // e o status do cliente. A caixa postal da operadora atende a ligacao,
       // entao conta como atendida.
-      ...(direction === "OUTBOUND"
-        ? { cliente: decidirAtendeu({}, false, undefined, statusDeFora(report)) }
-        : {}),
+      ...(saida ? { cliente: fora } : { atendidaFora: fora.atendeu === true }),
     };
   }
 
@@ -525,9 +535,10 @@ async function routeCallEnded(
       console.log(`[goto:route] conv=${conversationSpaceId} analise=null (sem participantes?)`);
       return;
     }
-    const answerers = quemAvisar(analise);
-    // provas: o que o relatorio disse de cada ramal. E o que mostra por que um
-    // aviso saiu ou nao, sem precisar pedir o relatorio de novo.
+    const cortado = relatorioCortado(body);
+    const answerers = quemAvisar(analise, cortado);
+    // provas: o que o relatorio disse de cada ramal de answerers. E o que mostra
+    // por que um aviso saiu ou nao, sem precisar pedir o relatorio de novo.
     console.log(
       `[goto:route] conv=${conversationSpaceId} tipo=${analise.tipo} ` +
         `caller=${analise.caller?.ramal || "-"} ` +
@@ -535,6 +546,8 @@ async function routeCallEnded(
         `numeroExterno=${analise.numeroExterno || "-"} ` +
         `provas=[${analise.answerers.map((a) => `${a.ramal}:${a.atendeuPor || "-"}`).join(",")}]` +
         (analise.cliente ? ` cliente=[${analise.cliente.por}]` : "") +
+        (analise.atendidaFora ? " atendida em numero de fora" : "") +
+        (cortado ? " relatorio cortado" : "") +
         (answerers.length ? "" : " ninguem atendeu, aviso nao enviado"),
     );
     if (answerers.length === 0) return;
@@ -846,6 +859,14 @@ function eventEnvolveExterno(body: Record<string, unknown>): boolean {
   return participants.some(
     (p) => isRecord(p) && isRecord(p.type) && p.type.value === "PHONE_NUMBER",
   );
+}
+
+// O GoTo guarda ate 250 eventos por ligacao e descarta os seguintes. Numa fila que
+// toca muito tempo, o atendimento pode ser um dos descartados. A marca vem so no
+// evento ENDING; o relatorio nao a traz.
+function relatorioCortado(body: Record<string, unknown>): boolean {
+  const content = isRecord(body.content) ? body.content : {};
+  return isRecord(content.metadata) && content.metadata.truncated === true;
 }
 
 // Extrai os ramais da ligacao. Faz busca profunda por qualquer campo
