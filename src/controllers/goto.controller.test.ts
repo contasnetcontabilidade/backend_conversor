@@ -1,6 +1,6 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { analisarChamada, quemAvisar } from "./goto.controller";
+import { analisarChamada, getReportComRetry, quemAvisar } from "./goto.controller";
 
 // Relatorio no formato do GoTo: cada ramal com a sequencia de status que ele
 // teve em callStates. Sem `status`, o ramal so aparece em participants.
@@ -183,4 +183,58 @@ test("relatorio cortado: o atendimento pode ter ficado de fora, entao avisa", ()
 test("entrada: o status do cliente nao entra na conta", () => {
   const rel = relatorio([{ ramal: "101", status: ATENDEU }], { cliente: SO_TOCOU });
   assert.deepEqual(avisados(rel), ["101"]);
+});
+
+// getReportComRetry sem rede e sem relogio: as respostas do GoTo saem da fila (a
+// ultima se repete) e as esperas so ficam anotadas.
+function goto(t: TestContext, respostas: (number | "rede")[]) {
+  Object.assign(process.env, {
+    GOTO_CLIENT_ID: "id",
+    GOTO_CLIENT_SECRET: "segredo",
+    GOTO_REFRESH_TOKEN: "refresh",
+  });
+  const visto = { pedidos: 0, esperas: [] as number[], erros: [] as string[] };
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.includes("/oauth/token")) {
+      return Response.json({ access_token: "t", expires_in: 3600 });
+    }
+    const r = respostas[Math.min(visto.pedidos++, respostas.length - 1)];
+    if (r === "rede") throw new TypeError("fetch failed");
+    return Response.json({ participants: [] }, { status: r });
+  });
+  t.mock.method(globalThis, "setTimeout", (f: () => void, ms: number) => {
+    visto.esperas.push(ms);
+    setImmediate(f);
+  });
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "error", (m: string) => void visto.erros.push(m));
+  return visto;
+}
+
+test("aviso: falha passageira do GoTo nao perde o relatorio", async (t) => {
+  const visto = goto(t, [404, 500, 429, "rede", 200]);
+  assert.ok(await getReportComRetry("conv-1", true));
+  assert.deepEqual(visto.esperas, [3_000, 10_000, 10_000, 10_000]);
+  assert.deepEqual(visto.erros, []);
+});
+
+test("aviso: GoTo fora do ar desiste em ate 90s e deixa registrado", async (t) => {
+  const visto = goto(t, [500]);
+  assert.equal(await getReportComRetry("conv-2", true), null);
+  assert.equal(visto.pedidos, 9);
+  assert.match(visto.erros[0], /conv=conv-2 .*HTTP 500.*desistiu depois de 80s/);
+});
+
+test("preview e criacao: a falha volta na hora, mas fica registrada", async (t) => {
+  const visto = goto(t, [500, 200]);
+  assert.equal(await getReportComRetry("conv-3"), null);
+  assert.deepEqual([visto.pedidos, visto.esperas], [1, []]);
+  assert.match(visto.erros[0], /conv=conv-3 .*HTTP 500/);
+});
+
+test("relatorio que nao fica pronto: 30 tentativas a cada 3s, como sempre", async (t) => {
+  const visto = goto(t, [404]);
+  assert.equal(await getReportComRetry("conv-4"), null);
+  assert.equal(visto.pedidos, 30);
+  assert.deepEqual(new Set(visto.esperas), new Set([3_000]));
 });
