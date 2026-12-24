@@ -389,6 +389,22 @@ deduplicando por id do participante e acumulando gravações e status. Ler só a
 lista declarada perdia atendentes **e gravações**: nessa ligação o sistema
 enxergava 1 trecho de áudio quando existiam 3.
 
+Quando faltam na lista, o cliente e quem ligou também são procurados nos eventos:
+
+- **O cliente** (`acharNumeroDeFora()`). Sem ele, a ligação passava por interna: na
+  que nós fizemos ninguém era avisado, e o chamado sairia no nome do próprio
+  escritório. O tipo `PHONE_NUMBER_UNKNOWN`, que o GoTo usa quando não informa o
+  nosso número, caía no mesmo erro. O celular que só tocou junto numa interna não
+  conta como cliente.
+- **Quem ligou**, na interna. Sem isso ele passava por atendente, e a ligação que
+  ninguém atendeu gerava aviso.
+
+Num relatório real só vimos faltar atendentes. Estes dois casos são prevenção.
+
+> **A `direction` não separa interna de externa.** O texto da documentação diz que
+> `INBOUND` é a ligação que começou fora, mas o exemplo de *Device Forwarding* é
+> entre ramais e vem como `INBOUND`. Quem decide é haver um número de fora.
+
 **2. `participants` não tem os campos de atendimento.** Os objetos só trazem
 `id`, `originator`, `legId` e `transcripts` — **não existe** `duration`,
 `hangupCause` nem horário de atendimento por participante. Já `callStates` é uma
@@ -420,6 +436,10 @@ tocou. Sem evidência, o aviso sai; e, se ninguém consta como atendido, sai tam
 para quem tem trecho gravado. O log `[goto:route]` traz em `provas=[...]` a prova
 de cada ramal de `answerers` e termina em `ninguem atendeu, aviso nao enviado`
 quando nada é publicado.
+
+Na interna, quem ligou é avisado primeiro, e quem atendeu, 25 s depois, se o
+chamado ainda não foi aberto. Se o Redis não responder a essa pergunta, o segundo
+aviso sai assim mesmo.
 
 **Na ligação que nós fazemos, quem decide é o cliente.** O ramal de quem liga já
 fica `CONNECTED` com o telefone do cliente ainda em `RINGING` (exemplos de Call
