@@ -16,30 +16,46 @@ interface Opcoes {
   direction?: "INBOUND" | "OUTBOUND";
   /** Status do numero de fora, na mesma linha do tempo. */
   cliente?: string[];
+  /** Status do celular para onde a ligacao de entrada foi desviada. */
+  celular?: string[];
 }
 function relatorio(ramais: Ramal[], opcoes: Opcoes = {}): Record<string, unknown> {
-  const { interna = false, direction = interna ? "OUTBOUND" : "INBOUND", cliente = [] } = opcoes;
+  const { interna = false, direction = interna ? "OUTBOUND" : "INBOUND" } = opcoes;
+  const { cliente = [], celular = [] } = opcoes;
   const linha = (r: Ramal) => ({
     id: `id-${r.ramal}`,
     originator: r.ligou ? `id-${r.ramal}` : "id-de-quem-ligou",
     type: { value: "LINE", extensionNumber: r.ramal, name: `PESSOA ${r.ramal} - SETOR` },
     ...(r.gravou ? { recordings: [{ id: `rec-${r.ramal}` }] } : {}),
   });
-  const deFora = {
-    id: "id-cliente",
-    originator: "id-cliente",
+  const numero = (id: string, originator: string) => ({
+    id,
+    originator,
     type: { value: "PHONE_NUMBER", number: "+557530000000", caller: { number: "+5575999990000" } },
-  };
-  const etapas = Math.max(cliente.length, ...ramais.map((r) => r.status?.length ?? 0));
+  });
+  // Quem liga tem o id igual ao originator: na entrada o cliente, na saida o ramal.
+  const ligou = ramais.find((r) => r.ligou);
+  const deFora = numero("id-cliente", ligou ? `id-${ligou.ramal}` : "id-cliente");
+  const desvio = numero("id-celular", "id-cliente");
+  const etapas = Math.max(
+    cliente.length,
+    celular.length,
+    ...ramais.map((r) => r.status?.length ?? 0),
+  );
   return {
     direction,
-    participants: [...(interna ? [] : [deFora]), ...ramais.map(linha)],
+    participants: [
+      ...(interna ? [] : [deFora]),
+      ...ramais.map(linha),
+      ...(celular.length ? [desvio] : []),
+    ],
     callStates: Array.from({ length: etapas }, (_, i) => ({
       participants: [
         ...ramais
           .filter((r) => r.status?.[i])
           .map((r) => ({ ...linha(r), status: { value: r.status?.[i] } })),
         ...(cliente[i] ? [{ ...deFora, status: { value: cliente[i] } }] : []),
+        ...(celular[i] ? [{ ...desvio, status: { value: celular[i] } }] : []),
       ],
     })),
   };
@@ -49,9 +65,9 @@ const ATENDEU = ["RINGING", "CONNECTED", "DISCONNECTING"];
 // Quem liga: o proprio ramal toca, conecta e fica assim enquanto o outro toca.
 const LIGOU = ["RINGING", "CONNECTED", "CONNECTED", "DISCONNECTING"];
 
-function avisados(rel: Record<string, unknown>): string[] {
+function avisados(rel: Record<string, unknown>, cortado?: boolean): string[] {
   const analise = analisarChamada(rel);
-  return analise ? quemAvisar(analise).map((l) => l.ramal) : [];
+  return analise ? quemAvisar(analise, cortado).map((l) => l.ramal) : [];
 }
 
 test("fila em que ninguem atendeu: ninguem e avisado", () => {
@@ -140,6 +156,28 @@ test("dois ramais conversaram e o celular so tocou: avisa", () => {
     { direction: "OUTBOUND", cliente: SO_TOCOU },
   );
   assert.deepEqual(avisados(rel), ["258", "252"]);
+});
+
+test("entrada desviada para o celular: avisa se atenderam la, e nao se so tocou", () => {
+  const com = (celular: string[]) =>
+    relatorio([{ ramal: "252", status: SO_TOCOU }], { cliente: ATENDEU, celular });
+  assert.deepEqual(avisados(com(ATENDEU)), ["252"]);
+  assert.deepEqual(avisados(com(SO_TOCOU)), []);
+});
+
+test("relatorio cortado: o atendimento pode ter ficado de fora, entao avisa", () => {
+  const fila = relatorio([
+    { ramal: "101", status: SO_TOCOU },
+    { ramal: "102", status: SO_TOCOU },
+  ]);
+  assert.deepEqual(avisados(fila, true), ["101", "102"]);
+  assert.deepEqual(avisados(fila), []);
+  // Se o atendimento ainda aparece, continua so quem atendeu.
+  const atendida = relatorio([
+    { ramal: "101", status: SO_TOCOU },
+    { ramal: "102", status: ATENDEU },
+  ]);
+  assert.deepEqual(avisados(atendida, true), ["102"]);
 });
 
 test("entrada: o status do cliente nao entra na conta", () => {
