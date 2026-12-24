@@ -359,25 +359,55 @@ export function quemAvisar(analise: AnaliseChamada, cortado = false): Participan
   return answerers.filter((l) => l.atendeu !== false || l.temGravacao);
 }
 
-// Status que os numeros de fora tiveram em callStates. Vazio = nao informado.
-// Na entrada, `semQuemLigou` tira o cliente (id igual ao originator) e sobra o
-// celular do desvio. Na saida quem liga e um ramal, entao nao ha quem tirar.
-function statusDeFora(report: Record<string, unknown>, semQuemLigou: boolean): Set<string> {
-  const lista = (v: unknown) => (Array.isArray(v) ? v.filter(isRecord) : []);
-  const conta = (p: Record<string, unknown>) =>
-    isRecord(p.type) &&
-    String(p.type.value || "").startsWith("PHONE_NUMBER") &&
-    !(semQuemLigou && p.id === p.originator);
+const registros = (v: unknown) => (Array.isArray(v) ? v.filter(isRecord) : []);
+
+function ehNumeroDeFora(p: Record<string, unknown>): boolean {
+  return isRecord(p.type) && String(p.type.value || "").startsWith("PHONE_NUMBER");
+}
+
+// Quem aparece nos eventos. A lista `participants` pode vir sem alguem que participou
+// (ver participantesDoRelatorio), e ai o cliente ou quem ligou so existe aqui.
+function participantesDosEventos(report: Record<string, unknown>): Record<string, unknown>[] {
+  return registros(report.callStates)
+    .flatMap((evento) => registros(evento.participants))
+    .filter((p) => p.id);
+}
+
+// Status que os participantes aceitos por `conta` tiveram em callStates. Vazio = nao
+// informado.
+function statusDe(
+  report: Record<string, unknown>,
+  conta: (p: Record<string, unknown>) => boolean,
+): Set<string> {
   // O evento pode trazer so {id, status}: ai a lista diz quem e.
-  const porId = new Map(lista(report.participants).filter((p) => p.id).map((p) => [p.id, p]));
+  const porId = new Map(registros(report.participants).filter((p) => p.id).map((p) => [p.id, p]));
   const status = new Set<string>();
-  for (const evento of lista(report.callStates)) {
-    for (const p of lista(evento.participants)) {
+  for (const evento of registros(report.callStates)) {
+    for (const p of registros(evento.participants)) {
       const st = isRecord(p.status) ? String(p.status.value || "") : "";
       if (st && conta(porId.get(p.id) ?? p)) status.add(st.toUpperCase());
     }
   }
   return status;
+}
+
+// O numero de fora, que e o que faz a ligacao ser com cliente. Na ordem: quem ligou de
+// fora; o PHONE_NUMBER da lista, para quem nos ligamos; e o numero que so esta nos
+// eventos ou veio como PHONE_NUMBER_UNKNOWN. Sem este ultimo a ligacao passava por
+// interna, e na que nos fizemos ninguem era avisado. Nele nao vale quem so tocou: o
+// celular que toca junto numa interna nao faz dela uma ligacao com cliente.
+function acharNumeroDeFora(report: Record<string, unknown>): Record<string, unknown> | undefined {
+  const lista = registros(report.participants);
+  const deFora = [...lista, ...participantesDosEventos(report)].filter(
+    (p) => p.id && ehNumeroDeFora(p),
+  );
+  const soTocou = (id: unknown) =>
+    decidirAtendeu({}, false, undefined, statusDe(report, (p) => p.id === id)).atendeu === false;
+  return (
+    deFora.find((p) => p.id === p.originator) ??
+    lista.find((p) => isRecord(p.type) && p.type.value === "PHONE_NUMBER") ??
+    deFora.find((p) => !soTocou(p.id))
+  );
 }
 
 // Analisa o relatorio: externo (com numero do cliente) ou interno (caller + answerers).// Analisa o relatorio: externo (com numero do cliente) ou interno (caller + answerers).
@@ -414,20 +444,29 @@ export function analisarChamada(
     },
   );
 
-  const externo = participants.find(
-    (p) => isRecord(p) && isRecord(p.type) && p.type.value === "PHONE_NUMBER",
-  );
-  if (externo && isRecord(externo) && isRecord(externo.type)) {
+  const externo = acharNumeroDeFora(report);
+  if (externo && isRecord(externo.type)) {
     const t = externo.type as Record<string, unknown>;
     const callerObj = isRecord(t.caller)
       ? (t.caller as Record<string, unknown>)
       : {};
+    // O PHONE_NUMBER_UNKNOWN so traz o `callee`, o numero para onde ligamos.
+    const calleeObj = isRecord(t.callee)
+      ? (t.callee as Record<string, unknown>)
+      : {};
     const numeroExterno =
       direction === "INBOUND"
         ? String(callerObj.number || t.number || "")
-        : String(t.number || callerObj.number || "");
+        : String(t.number || callerObj.number || calleeObj.number || "");
     const saida = direction === "OUTBOUND";
-    const fora = decidirAtendeu({}, false, undefined, statusDeFora(report, !saida));
+    // Na entrada, tira o cliente (id igual ao originator) e sobra o celular do desvio.
+    // Na saida quem liga e um ramal, entao nao ha quem tirar.
+    const fora = decidirAtendeu(
+      {},
+      false,
+      undefined,
+      statusDe(report, (p) => ehNumeroDeFora(p) && (saida || p.id !== p.originator)),
+    );
     // Externo: TODOS os ramais LINE sao atendentes (inclui os transferidos).
     return {
       tipo: "externo",
@@ -441,9 +480,11 @@ export function analisarChamada(
     };
   }
 
-  // Interno: caller = participante LINE onde id === originator (quem iniciou).
+  // Interno: caller = participante LINE onde id === originator (quem iniciou). Se ele so
+  // esta nos eventos e nao e achado, passa por atendente, e a interna que ninguem
+  // atendeu gera aviso.
   let caller: ParticipanteLinha | undefined;
-  for (const p of participants) {
+  for (const p of [...participants, ...participantesDosEventos(report)]) {
     if (
       isRecord(p) &&
       isRecord(p.type) &&
@@ -600,9 +641,17 @@ async function routeCallEnded(
       contatoNome: outro.nome,
     });
 
-    // 2) espera ~25s; se o chamado nao foi aberto, escala pros answerers.
+    // 2) espera ~25s; se o chamado nao foi aberto, escala pros answerers. Sem
+    // resposta do Redis avisa tambem: um aviso repetido e melhor que nenhum.
     await new Promise((r) => setTimeout(r, 25000));
-    if (!(await chamadoFoiAberto(conversationSpaceId))) {
+    const jaAberto = await chamadoFoiAberto(conversationSpaceId).catch((e) => {
+      console.error(
+        `[goto:route] conv=${conversationSpaceId} Redis nao disse se o chamado ja foi aberto, ` +
+          `avisa quem atendeu: ${getErrorMessage(e)}`,
+      );
+      return false;
+    });
+    if (!jaAberto) {
       await Promise.all(
         answerers.map((a) =>
           publicarRamal(a.ramal, {
