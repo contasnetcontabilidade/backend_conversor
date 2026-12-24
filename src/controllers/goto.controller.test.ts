@@ -34,15 +34,21 @@ function relatorio(ramais: Ramal[], opcoes: Opcoes = {}): Record<string, unknown
     type: { value: "LINE", extensionNumber: r.ramal, name: `PESSOA ${r.ramal} - SETOR` },
     ...(r.gravou ? { recordings: [{ id: `rec-${r.ramal}` }] } : {}),
   });
-  const numero = (id: string, originator: string) => ({
+  // `number` e sempre o numero do escritorio. O de fora vem em `caller` se foi ele
+  // que ligou, ou em `callee` se fomos nos que ligamos (doc do GoTo).
+  const numero = (id: string, originator: string, deFora: string) => ({
     id,
     originator,
-    type: { value: "PHONE_NUMBER", number: "+557530000000", caller: { number: "+5575999990000" } },
+    type: {
+      value: "PHONE_NUMBER",
+      number: "+557530000000",
+      [id === originator ? "caller" : "callee"]: { number: deFora },
+    },
   });
   // Quem liga tem o id igual ao originator: na entrada o cliente, na saida o ramal.
   const ligou = ramais.find((r) => r.ligou);
-  const deFora = numero("id-cliente", ligou ? `id-${ligou.ramal}` : "id-cliente");
-  const desvio = numero("id-celular", "id-cliente");
+  const deFora = numero("id-cliente", ligou ? `id-${ligou.ramal}` : "id-cliente", "+5575999990000");
+  const desvio = numero("id-celular", "id-cliente", "+5575988880000");
   const etapas = Math.max(
     cliente.length,
     celular.length,
@@ -219,13 +225,24 @@ test("cliente fora da lista: a ligacao continua sendo com cliente", () => {
     "id-cliente",
     relatorio([{ ramal: "252", status: SO_TOCOU }], { cliente: ATENDEU, celular: ATENDEU }),
   );
-  (desviada.participants as { type: unknown }[])[1].type = {
-    value: "PHONE_NUMBER",
-    number: "+557530000000",
-    callee: { number: "+5575988880000" },
-  };
   assert.deepEqual(avisados(desviada), ["252"]);
   assert.equal(analisarChamada(desviada)?.numeroExterno, "+5575999990000");
+});
+
+test("telefone do cliente: quem ligou ou para quem ligamos, nunca o do escritorio", () => {
+  const cliente = ["", "RINGING", "CONNECTED", "DISCONNECTING"];
+  const saida = relatorio([{ ramal: "258", status: LIGOU, ligou: true }], {
+    direction: "OUTBOUND",
+    cliente,
+  });
+  assert.equal(analisarChamada(saida)?.numeroExterno, "+5575999990000");
+  const entrada = relatorio([{ ramal: "101", status: ATENDEU }], { cliente: ATENDEU });
+  assert.equal(analisarChamada(entrada)?.numeroExterno, "+5575999990000");
+  // Se o GoTo nao disser para onde ligamos, fica sem numero.
+  const [doCliente] = saida.participants as { type: Record<string, unknown> }[];
+  delete doCliente.type.callee;
+  assert.equal(analisarChamada(saida)?.tipo, "externo");
+  assert.equal(analisarChamada(saida)?.numeroExterno, "");
 });
 
 test("numero sem DID (PHONE_NUMBER_UNKNOWN) tambem e cliente", () => {
