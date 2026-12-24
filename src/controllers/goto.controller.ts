@@ -512,21 +512,27 @@ async function routeCallEnded(
   body: Record<string, unknown>,
 ): Promise<void> {
   try {
-    const report = await getReportComRetry(conversationSpaceId);
+    const report = await getReportComRetry(conversationSpaceId, true);
     if (!isAblyConfigured()) return;
 
     if (!report) {
       // Fallback (relatorio nunca ficou pronto): usa o evento (cobre saida externa).
-      // Numero do cliente = o discado (dialString = event.to).
-      if (eventEnvolveExterno(body)) {
-        const ramais = extractExtensions(body);
-        const ev: CallEndedEvent = {
-          ...event,
-          tipo: "externo",
-          ...(event.to ? { contatoNumero: event.to } : {}),
-        };
-        await Promise.all(ramais.map((r) => publicarRamal(r, ev)));
-      }
+      // Numero do cliente = o discado (dialString = event.to). Quase nunca acha
+      // quem avisar: a doc do GoTo diz que o ENDING vem sem participantes. Quem
+      // protege o aviso e a insistencia de getReportComRetry.
+      const ramais = eventEnvolveExterno(body) ? extractExtensions(body) : [];
+      console.error(
+        `[goto:route] conv=${conversationSpaceId} sem relatorio, ` +
+          (ramais.length
+            ? `avisados pelo evento=[${ramais.join(",")}]`
+            : "aviso nao enviado"),
+      );
+      const ev: CallEndedEvent = {
+        ...event,
+        tipo: "externo",
+        ...(event.to ? { contatoNumero: event.to } : {}),
+      };
+      await Promise.all(ramais.map((r) => publicarRamal(r, ev)));
       return;
     }
 
@@ -830,24 +836,35 @@ export async function gotoChamadoController(req: Request, res: Response) {
 // ---- helpers ----
 
 // Busca o relatorio completo, esperando ele ficar pronto (roda em segundo
-// plano, entao pode ser paciente: ~30 tentativas x 3s = ate ~90s).
+// plano, entao pode ser paciente: a cada 3s, ate ~90s).
+//
+// `insistirNaFalha` e do aviso de ligacao encerrada: um unico 500, 429 ou queda
+// de rede do GoTo fazia a ligacao atendida sumir, e ninguem tenta de novo por ele.
+// Os outros usos nao insistem: o app ja repete o preview sozinho, e a criacao do
+// chamado segura a resposta da pessoa ate isto voltar. A espera na falha e maior
+// para nao martelar o GoTo quando o problema nao passa (token recusado).
 export async function getReportComRetry(
   conversationSpaceId: string,
+  insistirNaFalha = false,
 ): Promise<Record<string, unknown> | null> {
-  for (let tentativa = 0; tentativa < 30; tentativa++) {
+  let esperado = 0;
+  for (;;) {
     try {
       return await getCallReport(conversationSpaceId);
     } catch (error) {
-      const notReady =
+      const naoPronto =
         error instanceof AppError && error.code === "REPORT_NOT_READY";
-      if (notReady && tentativa < 29) {
-        await new Promise((r) => setTimeout(r, 3000));
-        continue;
+      const espera = naoPronto ? 3_000 : 10_000;
+      const ocorreu = `[goto:relatorio] conv=${conversationSpaceId} ${getErrorMessage(error)}`;
+      if (esperado + espera >= 90_000 || (!naoPronto && !insistirNaFalha)) {
+        console.error(`${ocorreu} (desistiu depois de ${esperado / 1000}s)`);
+        return null;
       }
-      return null;
+      if (!naoPronto) console.warn(`${ocorreu} (nova tentativa em ${espera / 1000}s)`);
+      esperado += espera;
+      await new Promise((r) => setTimeout(r, espera));
     }
   }
-  return null;
 }
 
 // Verdadeiro se algum participante do EVENTO e numero externo (PHONE_NUMBER).
