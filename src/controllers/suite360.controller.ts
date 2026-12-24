@@ -713,7 +713,8 @@ export async function suitePreviewController(req: Request, res: Response) {
         cliente: await resolverClienteInterno(),
         via: "padrao_interno",
       };
-    } else if (numeroExterno) {
+    } else {
+      // Sem numero, isto devolve nao_encontrado na hora e resta o que a IA ouviu.
       cliente = await resolverClientePorTelefone(numeroExterno);
       if (cliente.status !== "encontrado") {
         const porMencao = await resolverClientePorMencao(
@@ -728,8 +729,6 @@ export async function suitePreviewController(req: Request, res: Response) {
           };
         }
       }
-    } else {
-      cliente = { status: "nao_encontrado" };
     }
 
     // ----- Assunto (tipo de apontamento) -----
