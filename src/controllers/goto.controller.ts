@@ -450,14 +450,16 @@ export function analisarChamada(
     const callerObj = isRecord(t.caller)
       ? (t.caller as Record<string, unknown>)
       : {};
-    // O PHONE_NUMBER_UNKNOWN so traz o `callee`, o numero para onde ligamos.
     const calleeObj = isRecord(t.callee)
       ? (t.callee as Record<string, unknown>)
       : {};
+    // Quando nos ligamos, o cliente e o `callee`. O `number` e o do escritorio (doc do
+    // GoTo): com ele o chamado procurava o cliente pelo nosso proprio numero. Por isso
+    // nao serve nem de reserva; sem o `callee`, a ligacao fica sem numero.
     const numeroExterno =
       direction === "INBOUND"
         ? String(callerObj.number || t.number || "")
-        : String(t.number || callerObj.number || calleeObj.number || "");
+        : String(calleeObj.number || callerObj.number || "");
     const saida = direction === "OUTBOUND";
     // Na entrada, tira o cliente (id igual ao originator) e sobra o celular do desvio.
     // Na saida quem liga e um ramal, entao nao ha quem tirar.
@@ -601,8 +603,8 @@ async function routeCallEnded(
 
     if (analise.tipo === "externo") {
       // Numero do CLIENTE:
-      //  - SAIDA (OUTBOUND): e o numero DISCADO (dialString = event.to). O relatorio
-      //    as vezes traz o proprio numero do escritorio no participante externo.
+      //  - SAIDA (OUTBOUND): e o numero DISCADO (dialString = event.to) e, se ele nao
+      //    vier, o do relatorio.
       //  - ENTRADA (INBOUND): segue o numero do relatorio (caller = quem ligou).
       const dir = String(
         event.direction || (report as Record<string, unknown>).direction || "",
