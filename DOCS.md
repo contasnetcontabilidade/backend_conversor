@@ -416,9 +416,10 @@ analisada, senão quem liga sai sempre como "sem evidência" no log.
 No aviso, fazia a fila inteira receber a ligação que ninguém atendeu, e o "Abrir
 chamado" dela acaba em erro: sem atendimento não há gravação. Quem decide é
 `quemAvisar()`: só fica de fora o ramal com prova de que o telefone apenas
-tocou; sem evidência, ou com trecho gravado, o aviso sai. O log `[goto:route]`
-traz a prova de cada ramal em `provas=[...]` e termina em `ninguem atendeu,
-aviso nao enviado` quando nada é publicado.
+tocou. Sem evidência, o aviso sai; e, se ninguém consta como atendido, sai também
+para quem tem trecho gravado. O log `[goto:route]` traz em `provas=[...]` a prova
+de cada ramal de `answerers` e termina em `ninguem atendeu, aviso nao enviado`
+quando nada é publicado.
 
 **Na ligação que nós fazemos, quem decide é o cliente.** O ramal de quem liga já
 fica `CONNECTED` com o telefone do cliente ainda em `RINGING` (exemplos de Call
@@ -429,6 +430,19 @@ Exceção: dois ramais conectados conversaram entre si, como na interna que tamb
 chama o celular da pessoa, e aí o aviso sai. A caixa postal da operadora atende a
 ligação, então conta como atendida. O `callerOutcome` do GoTo não serve aqui: ele
 só existe no `report-summaries`, não no relatório completo.
+
+**Em dois casos "só tocou" não prova nada**, e o aviso volta a usar a lista do
+chamado, com a trava:
+
+- **Relatório cortado.** O GoTo guarda até 250 eventos por ligação e descarta os
+  seguintes. Numa fila que toca muito tempo, o atendimento pode ser um dos
+  descartados. A marca (`metadata.truncated`) vem só no evento `ENDING`, não no
+  relatório. No log: `relatorio cortado`.
+- **Entrada atendida num número de fora**, como no desvio para o celular. Quem
+  conecta é o celular, e o ramal aparece só tocando. No log: `atendida em numero
+  de fora`. O GoTo não documenta esse formato: a regra vem da definição de
+  `originator` (quem ligou tem o `id` igual a ele) e falta conferir numa ligação
+  real.
 
 Cada preview com mais de um ramal registra a decisão e a prova:
 
