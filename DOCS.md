@@ -252,7 +252,7 @@ Mostra quem está com o app aberto agora, separado por setor, com a versão de c
 - **REST** (`gotoApi.ts`, base `GOTO_API_BASE`):
   - **accountKey**: de `GOTO_ACCOUNT_KEY`, senão do cache, senão via `GET /me`.
   - **Webhook**: cria o canal `POST /notification-channel/v1/channels/<GOTO_CHANNEL_NICKNAME>` apontando para `<GOTO_PUBLIC_BASE>/api/goto/webhook/<GOTO_WEBHOOK_TOKEN>`, e assina os eventos `STARTING`/`ENDING`.
-  - **Relatório da ligação**: `GET /call-events-report/v1/reports/<conversationSpaceId>` (404 = ainda não pronto → o backend faz retry).
+  - **Relatório da ligação**: `GET /call-events-report/v1/reports/<conversationSpaceId>` (404 = ainda não pronto → o backend tenta de novo a cada 3 s, por até ~90 s). Se o GoTo falhar (5xx, 429, rede), só o aviso de ligação encerrada insiste, a cada 10 s dentro do mesmo limite; o preview e a criação desistem na hora, porque há uma pessoa esperando. Quem desiste deixa `[goto:relatorio] ... desistiu` no log.
   - **Gravação**: 2 passos — pega o `token` da gravação (precisa estar `UPLOADED`) e depois baixa o conteúdo (MP3/WAV) pro tmp.
 - O webhook é **fire-and-ack**: responde 200 imediatamente e roteia o evento em segundo plano (`waitUntil` da Vercel).
 
