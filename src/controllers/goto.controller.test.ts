@@ -1,6 +1,12 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { analisarChamada, getReportComRetry, quemAvisar } from "./goto.controller";
+import * as Ably from "ably";
+import {
+  analisarChamada,
+  getReportComRetry,
+  gotoWebhookController,
+  quemAvisar,
+} from "./goto.controller";
 
 // Relatorio no formato do GoTo: cada ramal com a sequencia de status que ele
 // teve em callStates. Sem `status`, o ramal so aparece em participants.
@@ -185,9 +191,101 @@ test("entrada: o status do cliente nao entra na conta", () => {
   assert.deepEqual(avisados(rel), ["101"]);
 });
 
+// A lista do relatorio pode vir sem alguem que participou, e que so esta nos eventos.
+function foraDaLista(id: string, rel: Record<string, unknown>): Record<string, unknown> {
+  const lista = rel.participants as { id: string }[];
+  return { ...rel, participants: lista.filter((p) => p.id !== id) };
+}
+
+test("cliente fora da lista: a ligacao continua sendo com cliente", () => {
+  const saida = (cliente: string[]) =>
+    foraDaLista(
+      "id-cliente",
+      relatorio([{ ramal: "258", status: LIGOU, ligou: true }], { direction: "OUTBOUND", cliente }),
+    );
+  assert.deepEqual(avisados(saida(["", "RINGING", "CONNECTED", "DISCONNECTING"])), ["258"]);
+  assert.deepEqual(avisados(saida(["", "RINGING", "RINGING", "DISCONNECTING"])), []);
+
+  const entrada = foraDaLista(
+    "id-cliente",
+    relatorio([{ ramal: "101", status: ATENDEU }], { cliente: ATENDEU }),
+  );
+  assert.deepEqual(avisados(entrada), ["101"]);
+  assert.equal(analisarChamada(entrada)?.tipo, "externo");
+  assert.equal(analisarChamada(entrada)?.numeroExterno, "+5575999990000");
+
+  // Desviada: o celular esta na lista, mas quem ligou continua sendo o cliente.
+  const desviada = foraDaLista(
+    "id-cliente",
+    relatorio([{ ramal: "252", status: SO_TOCOU }], { cliente: ATENDEU, celular: ATENDEU }),
+  );
+  (desviada.participants as { type: unknown }[])[1].type = {
+    value: "PHONE_NUMBER",
+    number: "+557530000000",
+    callee: { number: "+5575988880000" },
+  };
+  assert.deepEqual(avisados(desviada), ["252"]);
+  assert.equal(analisarChamada(desviada)?.numeroExterno, "+5575999990000");
+});
+
+test("numero sem DID (PHONE_NUMBER_UNKNOWN) tambem e cliente", () => {
+  const saida = (cliente: string[]) => {
+    const rel = relatorio([{ ramal: "258", status: LIGOU, ligou: true }], {
+      direction: "OUTBOUND",
+      cliente,
+    });
+    // O mesmo objeto da lista aparece copiado nos eventos: troca o tipo em todos.
+    const eventos = rel.callStates as { participants: Record<string, unknown>[] }[];
+    for (const p of [rel, ...eventos].flatMap((e) => e.participants as Record<string, unknown>[])) {
+      if (p.id === "id-cliente") {
+        p.type = { value: "PHONE_NUMBER_UNKNOWN", callee: { number: "+5575999990000" } };
+      }
+    }
+    return rel;
+  };
+  const atendida = saida(["", "RINGING", "CONNECTED", "DISCONNECTING"]);
+  assert.deepEqual(avisados(atendida), ["258"]);
+  assert.equal(analisarChamada(atendida)?.numeroExterno, "+5575999990000");
+  assert.deepEqual(avisados(saida(["", "RINGING", "RINGING", "DISCONNECTING"])), []);
+});
+
+test("interna: o celular que so tocou junto, visto so nos eventos, nao a torna externa", () => {
+  const rel = foraDaLista(
+    "id-cliente",
+    relatorio(
+      [
+        { ramal: "258", status: LIGOU, ligou: true },
+        { ramal: "252", status: ATENDEU },
+      ],
+      { direction: "OUTBOUND", cliente: SO_TOCOU },
+    ),
+  );
+  const analise = analisarChamada(rel);
+  assert.equal(analise?.tipo, "interno");
+  assert.equal(analise?.caller?.ramal, "258");
+  assert.deepEqual(avisados(rel), ["252"]);
+});
+
+test("interna com quem ligou fora da lista: ele nao conta como atendente", () => {
+  const com = (status: string[]) =>
+    foraDaLista(
+      "id-258",
+      relatorio([{ ramal: "258", status: LIGOU, ligou: true }, { ramal: "252", status }], {
+        interna: true,
+      }),
+    );
+  assert.deepEqual(avisados(com(SO_TOCOU)), []);
+  assert.deepEqual(avisados(com(ATENDEU)), ["252"]);
+  assert.equal(analisarChamada(com(ATENDEU))?.caller?.ramal, "258");
+});
+
 // getReportComRetry sem rede e sem relogio: as respostas do GoTo saem da fila (a
 // ultima se repete) e as esperas so ficam anotadas.
-function goto(t: TestContext, respostas: (number | "rede")[]) {
+function goto(
+  t: TestContext,
+  respostas: (number | "rede")[],
+  relatorioDoGoto: unknown = { participants: [] },
+) {
   Object.assign(process.env, {
     GOTO_CLIENT_ID: "id",
     GOTO_CLIENT_SECRET: "segredo",
@@ -195,12 +293,13 @@ function goto(t: TestContext, respostas: (number | "rede")[]) {
   });
   const visto = { pedidos: 0, esperas: [] as number[], erros: [] as string[] };
   t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.startsWith("https://redis.teste")) throw new TypeError("fetch failed");
     if (url.includes("/oauth/token")) {
       return Response.json({ access_token: "t", expires_in: 3600 });
     }
     const r = respostas[Math.min(visto.pedidos++, respostas.length - 1)];
     if (r === "rede") throw new TypeError("fetch failed");
-    return Response.json({ participants: [] }, { status: r });
+    return Response.json(relatorioDoGoto, { status: r });
   });
   t.mock.method(globalThis, "setTimeout", (f: () => void, ms: number) => {
     visto.esperas.push(ms);
@@ -237,4 +336,39 @@ test("relatorio que nao fica pronto: 30 tentativas a cada 3s, como sempre", asyn
   assert.equal(await getReportComRetry("conv-4"), null);
   assert.equal(visto.pedidos, 30);
   assert.deepEqual(new Set(visto.esperas), new Set([3_000]));
+});
+
+test("interna com o Redis fora do ar: quem atendeu e avisado mesmo assim", async (t) => {
+  const visto = goto(
+    t,
+    [200],
+    relatorio([{ ramal: "258", status: LIGOU, ligou: true }, { ramal: "252", status: ATENDEU }], {
+      interna: true,
+    }),
+  );
+  const env = {
+    GOTO_WEBHOOK_TOKEN: "token",
+    ABLY_API_KEY: "falsa.x:y",
+    KV_REST_API_URL: "https://redis.teste",
+    KV_REST_API_TOKEN: "teste",
+  };
+  Object.assign(process.env, env);
+  t.after(() => Object.keys(env).forEach((k) => delete process.env[k]));
+  t.mock.method(console, "log", () => {});
+  const avisos: string[] = [];
+  const canal = Object.getPrototypeOf(new Ably.Rest("falsa.x:y").channels.get("x"));
+  t.mock.method(canal, "publish", async function (this: { name: string }) {
+    avisos.push(this.name);
+  });
+
+  const state = { type: "ENDING", participants: [] };
+  const content = { metadata: { conversationSpaceId: "conv-5", direction: "OUTBOUND" }, state };
+  await gotoWebhookController(
+    { params: { token: "token" }, body: { content } } as never,
+    { sendStatus() {} } as never,
+  );
+  // O roteamento segue depois da resposta: espera ele acabar, com limite.
+  for (let i = 0; i < 500 && avisos.length < 2; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(avisos, ["ramal:258", "ramal:252"]);
+  assert.ok(visto.erros.some((e) => /conv=conv-5 .*Redis/.test(e)));
 });
